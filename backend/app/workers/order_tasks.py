@@ -180,6 +180,8 @@ async def reconcile_recent_child_panel_orders(db: AsyncSession, days: int = 30) 
                     actual_kes = round(chg_dec * Decimal(str(settings.DEFAULT_USD_TO_KES)), 2)
                 else:
                     actual_kes = round(chg_dec, 2)
+            elif ord_item.provider_cost and Decimal(str(ord_item.provider_cost)) > Decimal("0.00"):
+                actual_kes = Decimal(str(ord_item.provider_cost))
             elif ord_item.service and ord_item.service.provider_rate and ord_item.service.provider_rate > Decimal("0.00"):
                 is_pkg = ord_item.service.service_type and str(ord_item.service.service_type).lower() == "package"
                 qty = ord_item.quantity or 1

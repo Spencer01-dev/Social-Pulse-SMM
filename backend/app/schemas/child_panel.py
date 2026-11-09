@@ -60,6 +60,11 @@ class ChildPanelStatusUpdate(BaseModel):
     notes: Optional[str] = None
 
 
+class ChildPanelExpiryUpdate(BaseModel):
+    expires_at: datetime
+    auto_renew: Optional[bool] = None
+
+
 class ChildPanelOrderStats(BaseModel):
     total_orders: int
     pending_orders: int

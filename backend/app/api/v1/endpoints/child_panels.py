@@ -26,6 +26,7 @@ from app.schemas.analytics import DailyRevenueItem
 from app.schemas.child_panel import (
     ChildPanelAdminCredentialsUpdate,
     ChildPanelCreate,
+    ChildPanelExpiryUpdate,
     ChildPanelOrderResponse,
     ChildPanelOrderStats,
     ChildPanelPaymentGatewayConfig,
@@ -305,6 +306,30 @@ async def update_child_panel_status_admin(
     panel.status = payload.status
     if payload.notes:
         panel.notes = payload.notes
+    db.add(panel)
+    await db.commit()
+    await db.refresh(panel)
+    return panel
+
+
+@router.patch("/admin/{panel_id}/expiry", response_model=ChildPanelResponse)
+async def update_child_panel_expiry_admin(
+    panel_id: uuid.UUID,
+    payload: ChildPanelExpiryUpdate,
+    db: AsyncSession = Depends(get_db),
+    admin_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN]))
+) -> Any:
+    """
+    Staff endpoint to directly set child panel rent expiry date.
+    """
+    query = await db.execute(select(ChildPanel).where(ChildPanel.id == panel_id))
+    panel = query.scalars().first()
+    if not panel:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Child panel not found.")
+
+    panel.expires_at = payload.expires_at
+    if payload.auto_renew is not None:
+        panel.auto_renew = payload.auto_renew
     db.add(panel)
     await db.commit()
     await db.refresh(panel)
