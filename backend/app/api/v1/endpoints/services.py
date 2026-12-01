@@ -180,7 +180,7 @@ async def list_public_services(
         )
 
     if cache_key:
-        set_cache(cache_key, clean_services, ttl_seconds=60)
+        set_cache(cache_key, clean_services, ttl_seconds=900)
 
     return clean_services
 
@@ -244,7 +244,7 @@ async def list_available_categories(
         return (5, cat)
 
     cats.sort(key=category_sort_key)
-    set_cache(cache_key, cats, ttl_seconds=300)
+    set_cache(cache_key, cats, ttl_seconds=1800)
     return cats
 
 
@@ -290,7 +290,7 @@ async def list_available_platforms(db: AsyncSession = Depends(get_db)) -> Any:
             )
         )
 
-    set_cache(cache_key, summaries, ttl_seconds=300)
+    set_cache(cache_key, summaries, ttl_seconds=1800)
     return summaries
 
 
@@ -352,5 +352,5 @@ async def get_service_details(
         refill_available=service.refill_available,
         cancel_available=service.cancel_available
     )
-    set_cache(cache_key, res, ttl_seconds=60)
+    set_cache(cache_key, res, ttl_seconds=900)
     return res

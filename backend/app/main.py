@@ -24,12 +24,13 @@ logger = logging.getLogger("socialpulse.order_poller")
 
 async def order_status_poller_loop():
     """
-    Automated background worker that polls upstream providers for live order status updates
-    every 15 seconds. Transitions orders (Pending -> Processing -> In Progress -> Completed/Partial/Canceled)
-    and executes auto-refunds in real-time.
+    Adaptive background worker that polls upstream providers for live order status updates.
+    Sleeps 45s when active orders exist, and backs off to 120s when idle to minimize
+    Supabase database queries and free-tier quota consumption.
     """
-    logger.info("[*] Automated real-time order poller started.")
+    logger.info("[*] Automated adaptive order poller started.")
     while True:
+        checked = 0
         try:
             async with AsyncSessionLocal() as session:
                 checked, updated = await sync_active_orders(session)
@@ -38,18 +39,18 @@ async def order_status_poller_loop():
         except Exception as e:
             logger.error(f"[!] Error in automated order status poller: {e}")
 
-        await asyncio.sleep(8)
+        await asyncio.sleep(45 if checked > 0 else 120)
 
 
 async def service_catalog_sync_loop():
     """
     Periodic worker that keeps provider rates, wholesale rates, and catalog
-    synchronized with upstream JAP every 3 hours.
+    synchronized with upstream JAP once every 24 hours to conserve DB quota.
     """
     logger.info("[*] Periodic service catalog sync worker started.")
     while True:
         try:
-            await asyncio.sleep(3 * 3600)  # every 3 hours
+            await asyncio.sleep(24 * 3600)  # every 24 hours
             async with AsyncSessionLocal() as session:
                 from app.workers.service_sync import sync_services_from_provider
                 from app.core.cache import clear_all_cache
@@ -690,22 +691,20 @@ async def lifespan(app: FastAPI):
                     await db.commit()
                     await db.refresh(jap_prov)
 
-                # 2. Check if JAP has services
+                # 2. Check if JAP has services; only sync on startup if empty to avoid heavy DB writes on every restart
                 jap_cnt = await db.execute(
                     select(func.count(Service.id)).where(Service.provider_id == jap_prov.id)
                 )
                 jap_service_count = jap_cnt.scalar() or 0
 
-                print(f"[*] Running live background service catalog sync from JAP ({jap_service_count} in DB)...")
-                total, created, updated = await sync_services_from_provider(db, provider_slug="jap")
-                print(f"[+] JAP catalog sync complete: {total} fetched, {created} created, {updated} updated.")
-                from app.core.cache import clear_all_cache
-                clear_all_cache()
-
-                # Reconcile recent child panel orders so provider_cost, wholesale_cost, and owner balance match live JAP charges
-                from app.workers.order_tasks import reconcile_recent_child_panel_orders
-                reconciled = await reconcile_recent_child_panel_orders(db, days=14)
-                print(f"[+] Startup child panel order reconciliation complete: {reconciled} orders synchronized.")
+                if jap_service_count == 0:
+                    print("[*] No JAP services in DB. Running initial background service catalog sync from JAP...")
+                    total, created, updated = await sync_services_from_provider(db, provider_slug="jap")
+                    print(f"[+] JAP catalog sync complete: {total} fetched, {created} created, {updated} updated.")
+                    from app.core.cache import clear_all_cache
+                    clear_all_cache()
+                else:
+                    print(f"[+] {jap_service_count} JAP services already present in DB. Skipping startup full catalog sync.")
         except Exception as exc:
             print(f"[!] Warning during background JAP service check: {exc}")
 

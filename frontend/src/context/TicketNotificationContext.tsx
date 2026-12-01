@@ -44,8 +44,12 @@ export const TicketNotificationProvider: React.FC<{ children: React.ReactNode }>
 
     if (!isAuthenticated) return;
 
-    // Periodic poll every 15 seconds for real-time responsiveness
-    const interval = setInterval(refreshCounts, 15000);
+    // Periodic poll every 60 seconds (only when tab is visible) to conserve backend/DB quota
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshCounts();
+      }
+    }, 60000);
 
     // Refresh when user returns to window tab
     const handleVisibilityChange = () => {
