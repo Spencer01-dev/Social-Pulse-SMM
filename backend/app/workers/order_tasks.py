@@ -15,6 +15,26 @@ from app.providers.manager import get_provider
 logger = logging.getLogger("socialpulse.order_tasks")
 
 
+async def _get_provider_client(
+    db: AsyncSession,
+    provider_obj: Provider | None = None,
+    provider_id=None,
+    slug: str = "jap",
+):
+    """Resolve provider client using DB-stored api_url/api_key_encrypted first, falling back to env settings."""
+    if not provider_obj and provider_id:
+        p_res = await db.execute(select(Provider).where(Provider.id == provider_id))
+        provider_obj = p_res.scalars().first()
+    if not provider_obj:
+        p_res = await db.execute(select(Provider).where(Provider.slug == slug))
+        provider_obj = p_res.scalars().first()
+
+    p_slug = (provider_obj.slug if provider_obj and provider_obj.slug else slug)
+    p_url = getattr(provider_obj, "api_url", None) or None
+    p_key = getattr(provider_obj, "api_key_encrypted", None) or None
+    return get_provider(slug=p_slug, api_url=p_url, api_key=p_key)
+
+
 def map_provider_status(provider_status_str: str) -> OrderStatus:
     """
     Map external provider status strings to SocialPulse OrderStatus enum.
@@ -161,7 +181,7 @@ async def reconcile_recent_child_panel_orders(db: AsyncSession, days: int = 30) 
     result = await db.execute(query)
     orders = result.scalars().all()
     updated_count = 0
-    provider_client = get_provider(slug="jap")
+    provider_client = await _get_provider_client(db, slug="jap")
 
     for ord_item in orders:
         try:
@@ -290,16 +310,12 @@ async def sync_active_orders(db: AsyncSession) -> Tuple[int, int]:
     total_updated = 0
 
     for order in active_orders:
-        provider_slug = "jap"
-        if order.provider and order.provider.slug:
-            provider_slug = order.provider.slug
-        elif order.provider_id:
-            p_res = await db.execute(select(Provider).where(Provider.id == order.provider_id))
-            p_obj = p_res.scalars().first()
-            if p_obj and p_obj.slug:
-                provider_slug = p_obj.slug
-
-        provider_client = get_provider(slug=provider_slug)
+        provider_client = await _get_provider_client(
+            db,
+            provider_obj=order.provider,
+            provider_id=order.provider_id,
+            slug="jap",
+        )
 
         try:
             status_data = await provider_client.get_order_status(order.provider_order_id)
@@ -472,16 +488,12 @@ async def sync_single_order(db: AsyncSession, order: Order) -> Tuple[bool, Order
                 await db.commit()
         return False, order
 
-    provider_slug = "jap"
-    if order.provider and order.provider.slug:
-        provider_slug = order.provider.slug
-    elif order.provider_id:
-        p_res = await db.execute(select(Provider).where(Provider.id == order.provider_id))
-        p_obj = p_res.scalars().first()
-        if p_obj and p_obj.slug:
-            provider_slug = p_obj.slug
-
-    provider_client = get_provider(slug=provider_slug)
+    provider_client = await _get_provider_client(
+        db,
+        provider_obj=order.provider,
+        provider_id=order.provider_id,
+        slug="jap",
+    )
 
     try:
         status_data = await provider_client.get_order_status(order.provider_order_id)
