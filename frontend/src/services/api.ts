@@ -4,10 +4,10 @@ import { HealthStatus } from '../types';
 let rawBaseUrl =
   import.meta.env.VITE_API_URL ||
   import.meta.env.VITE_API_BASE_URL ||
-  'https://social-pulse-smm-0geu.onrender.com/api/v1';
+  'https://social-pulse-smm.onrender.com/api/v1';
 
-if (rawBaseUrl && rawBaseUrl.includes('social-pulse-smm.onrender.com')) {
-  rawBaseUrl = rawBaseUrl.replace('social-pulse-smm.onrender.com', 'social-pulse-smm-0geu.onrender.com');
+if (rawBaseUrl && rawBaseUrl.includes('social-pulse-smm-0geu.onrender.com')) {
+  rawBaseUrl = rawBaseUrl.replace('social-pulse-smm-0geu.onrender.com', 'social-pulse-smm.onrender.com');
 }
 
 const API_BASE_URL =

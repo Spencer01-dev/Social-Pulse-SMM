@@ -56,7 +56,7 @@ export default async function handler(request) {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 2000);
         const res = await fetch(
-          `https://social-pulse-smm-0geu.onrender.com/api/v1/tenant/resolve?domain=${encodeURIComponent(
+          `https://social-pulse-smm.onrender.com/api/v1/tenant/resolve?domain=${encodeURIComponent(
             cleanHost
           )}`,
           { signal: controller.signal }
