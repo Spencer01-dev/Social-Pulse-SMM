@@ -34,6 +34,7 @@ const AdminDashboardPage = lazy(() => import('./pages/admin/AdminDashboardPage')
 const AdminOrdersPage = lazy(() => import('./pages/admin/AdminOrdersPage').then(m => ({ default: m.AdminOrdersPage })));
 const AdminTicketsPage = lazy(() => import('./pages/admin/AdminTicketsPage').then(m => ({ default: m.AdminTicketsPage })));
 const AdminServicesPage = lazy(() => import('./pages/admin/AdminServicesPage').then(m => ({ default: m.AdminServicesPage })));
+const AdminFundsPage = lazy(() => import('./pages/admin/AdminFundsPage').then(m => ({ default: m.AdminFundsPage })));
 const AdminUsersPage = lazy(() => import('./pages/admin/AdminUsersPage').then(m => ({ default: m.AdminUsersPage })));
 const AdminSettingsPage = lazy(() => import('./pages/admin/AdminSettingsPage').then(m => ({ default: m.AdminSettingsPage })));
 
@@ -204,6 +205,14 @@ export const App: React.FC = () => {
               element={
                 <ProtectedRoute allowedRoles={['admin', 'super_admin']}>
                   <AdminServicesPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="admin/funds"
+              element={
+                <ProtectedRoute allowedRoles={['admin', 'super_admin']}>
+                  <AdminFundsPage />
                 </ProtectedRoute>
               }
             />

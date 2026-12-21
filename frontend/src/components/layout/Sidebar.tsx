@@ -103,6 +103,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
     },
     { name: 'Service Management', href: '/admin/services', icon: Sliders },
     { name: 'User Management', href: '/admin/users', icon: Users },
+    ...(user?.role === 'super_admin' || (user?.role === 'admin' && user?.tenant_id) ? [{ name: 'Funds', href: '/admin/funds', icon: Users }] : []),
     { name: 'Platform Settings', href: '/admin/settings', icon: Settings },
   ];
 

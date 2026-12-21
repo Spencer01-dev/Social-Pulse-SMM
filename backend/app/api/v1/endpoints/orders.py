@@ -233,13 +233,14 @@ async def create_order(
             panel_owner = owner_q.scalars().first()
             if panel_owner:
                 if panel_owner.balance <= Decimal("0.00") or panel_owner.balance < wholesale_cost or (panel_owner.balance - wholesale_cost) < Decimal("0.00"):
+                    # Customers must never learn about the panel's funds; log it for staff only
+                    logging.getLogger(__name__).warning(
+                        "Panel %s out of funds: owner has KES %s, order needs KES %s",
+                        panel.domain, panel_owner.balance, wholesale_cost,
+                    )
                     raise HTTPException(
-                        status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                        detail=(
-                            f"Child panel owner has insufficient wholesale fulfillment balance "
-                            f"(KES {panel_owner.balance:,.2f} available, KES {wholesale_cost:,.2f} required). "
-                            f"Please top up the Parent Wholesale Balance."
-                        )
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="This service is temporarily unavailable. You have not been charged. Please try again later."
                     )
 
     # 5. Deduct funds from customer wallet (guaranteed non-negative)

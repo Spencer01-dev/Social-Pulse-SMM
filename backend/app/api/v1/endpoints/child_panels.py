@@ -1786,7 +1786,7 @@ async def adjust_child_panel_user_balance(
     """Credit or debit a customer's wallet balance on this child panel."""
     panel = await get_panel_and_verify_owner(panel_id, db, current_user)
 
-    res = await db.execute(select(User).where(User.id == user_id, User.tenant_id == panel.id))
+    res = await db.execute(select(User).where(User.id == user_id, User.tenant_id == panel.id).with_for_update())
     user_record = res.scalars().first()
     if not user_record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found under this panel.")
