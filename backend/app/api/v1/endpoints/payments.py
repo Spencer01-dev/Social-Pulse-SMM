@@ -1,10 +1,13 @@
+import hashlib
+import hmac
+import json
+import logging
 import uuid
 from decimal import Decimal
 from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_active_user
 from app.api.v1.endpoints.tenant import MAIN_PLATFORM_DOMAINS
@@ -22,6 +25,7 @@ from app.payments.exchange_rate import exchange_rate_service
 from app.payments.mpesa import mpesa_client, normalize_phone_number
 from app.payments.payhero import PayHeroClient, payhero_client
 from app.payments.paystack import paystack_provider
+from app.services.deposit_service import payhero_credentials, verify_and_settle
 from app.schemas.payment import (
     CurrenciesResponse,
     MpesaSTKPushRequest,
@@ -33,6 +37,7 @@ from app.schemas.payment import (
 )
 
 router = APIRouter(prefix="/payments", tags=["Payments & Mobile Money"])
+logger = logging.getLogger("socialpulse.payments")
 
 
 @router.get("/currencies", response_model=CurrenciesResponse)
@@ -79,6 +84,26 @@ async def resolve_tenant_panel(
     return None
 
 
+def _payhero_callback_url(request: Request) -> str:
+    """Send the callback to the same backend that is handling this deposit."""
+    host = request.url.hostname or ""
+    if host.endswith(".onrender.com"):
+        return f"https://{host}{settings.API_V1_STR}/payments/payhero/callback"
+    return settings.PAYHERO_CALLBACK_URL
+
+
+async def _find_deposit(db: AsyncSession, refs, user_id=None) -> Optional[Transaction]:
+    """Find a deposit by any reference we or the provider use for it."""
+    filters = [Transaction.payment_reference.in_(refs)]
+    for key in ("external_reference", "checkout_request_id", "payhero_reference", "mpesa_checkout_id", "reference"):
+        filters.append(Transaction.metadata_json[key].astext.in_(refs))
+    query = select(Transaction).where(Transaction.type == TransactionType.DEPOSIT, or_(*filters))
+    if user_id:
+        query = query.where(Transaction.user_id == user_id)
+    result = await db.execute(query.order_by(desc(Transaction.created_at)).limit(1))
+    return result.scalars().first()
+
+
 # =========================================================================
 # SAFARICOM M-PESA & PAYHERO TILL STK PUSH ENGINE
 # =========================================================================
@@ -108,25 +133,8 @@ async def initiate_mpesa_stk_push(
         )
 
     panel = await resolve_tenant_panel(request, x_tenant_domain, current_user, db)
-    gw = (panel.metadata_json or {}).get("payment_gateway", {}) if panel else {}
-    is_skake = bool(
-        panel
-        and (
-            "skakegains" in panel.domain.lower()
-            or "shakegains" in panel.domain.lower()
-        )
-    )
-    use_child_payhero = (
-        panel is not None
-        and (
-            is_skake
-            or (
-                gw.get("is_active", True)
-                and gw.get("gateway_provider") == "payhero"
-                and bool(gw.get("payhero_channel_id"))
-            )
-        )
-    )
+    child_creds = payhero_credentials(panel)
+    use_child_payhero = child_creds is not None
     use_platform_payhero = (
         not use_child_payhero
         and bool(settings.PAYHERO_API_KEY)
@@ -135,10 +143,10 @@ async def initiate_mpesa_stk_push(
 
     if use_child_payhero or use_platform_payhero:
         if use_child_payhero:
-            channel_id = str(gw.get("payhero_channel_id") or ("14160" if is_skake else "14160"))
-            api_key = gw.get("payhero_api_key") or ("qrQKEw0HwQ73lnkXo7hP" if is_skake else settings.PAYHERO_API_KEY)
-            api_secret = gw.get("payhero_api_secret") or ("F9fPm9T1Qu7g0MGDLaFakTuqOF9iZIPRVo9PyynT" if is_skake else "")
-            account_name = gw.get("payhero_account_name") or ("shakegains" if is_skake else (panel.domain if panel else "SocialPulse"))
+            channel_id = child_creds["channel_id"]
+            api_key = child_creds["api_key"]
+            api_secret = child_creds["api_secret"]
+            account_name = child_creds["account_name"]
         else:
             channel_id = str(settings.PAYHERO_CHANNEL_ID)
             api_key = settings.PAYHERO_API_KEY
@@ -149,6 +157,7 @@ async def initiate_mpesa_stk_push(
             api_key=api_key,
             api_secret=api_secret,
             channel_id=channel_id,
+            callback_url=_payhero_callback_url(request),
         )
         external_ref = f"PH-{uuid.uuid4().hex[:12].upper()}"
 
@@ -194,6 +203,8 @@ async def initiate_mpesa_stk_push(
                 "channel_id": channel_id,
                 "external_reference": external_ref,
                 "checkout_request_id": checkout_id,
+                "payhero_reference": (ph_resp.get("raw_response") or {}).get("reference") or checkout_id,
+                "mpesa_checkout_id": (ph_resp.get("raw_response") or {}).get("CheckoutRequestID"),
                 "gateway": "payhero",
                 "panel_id": str(panel.id) if panel else None,
             }
@@ -260,85 +271,28 @@ async def mpesa_daraja_callback(
     db: AsyncSession = Depends(get_db)
 ) -> Any:
     """
-    Public Webhook endpoint for Safaricom Daraja Lipa Na M-Pesa STK Push callbacks.
-    Guarantees atomic credit and prevents duplicate transactions.
+    Safaricom Daraja STK callback. The result is confirmed with Safaricom before crediting.
     """
     try:
         data = await request.json()
+        stk_callback = data.get("Body", {}).get("stkCallback", {})
+        checkout_request_id = stk_callback.get("CheckoutRequestID")
     except Exception:
         return {"ResultCode": 1, "ResultDesc": "Invalid JSON"}
-
-    body = data.get("Body", {})
-    stk_callback = body.get("stkCallback", {})
-    checkout_request_id = stk_callback.get("CheckoutRequestID")
-    result_code = stk_callback.get("ResultCode")
-    result_desc = stk_callback.get("ResultDesc", "No description")
 
     if not checkout_request_id:
         return {"ResultCode": 1, "ResultDesc": "Missing CheckoutRequestID"}
 
-    # Find matching transaction
-    query = await db.execute(
-        select(Transaction)
-        .options(selectinload(Transaction.user))
-        .where(Transaction.payment_reference == checkout_request_id)
-        .with_for_update()
-    )
-    transaction = query.scalars().first()
-
+    transaction = await _find_deposit(db, [checkout_request_id])
     if not transaction:
         return {"ResultCode": 0, "ResultDesc": "Transaction not found locally, acknowledged."}
 
-    # If already completed or failed, ignore duplicate callback
-    if transaction.status != TransactionStatus.PENDING:
-        return {"ResultCode": 0, "ResultDesc": "Transaction already processed."}
-
-    user = transaction.user
-    if not user:
-        return {"ResultCode": 1, "ResultDesc": "User associated with transaction missing."}
-
-    if result_code == 0:
-        # Success: extract metadata
-        metadata_items = stk_callback.get("CallbackMetadata", {}).get("Item", [])
-        extracted = {}
-        for item in metadata_items:
-            extracted[item.get("Name")] = item.get("Value")
-
-        receipt_number = str(extracted.get("MpesaReceiptNumber", checkout_request_id))
-        paid_amount = Decimal(str(extracted.get("Amount", transaction.amount)))
-
-        # Update User Balance atomically
-        balance_before = user.balance
-        user.balance += paid_amount
-        balance_after = user.balance
-
-        # Finalize Transaction Record
-        transaction.balance_before = balance_before
-        transaction.balance_after = balance_after
-        transaction.amount = paid_amount
-        transaction.payment_reference = receipt_number
-        transaction.status = TransactionStatus.COMPLETED
-        transaction.description = f"Lipa Na M-Pesa Deposit (Receipt: {receipt_number})"
-        transaction.metadata_json = {
-            **(transaction.metadata_json or {}),
-            "mpesa_receipt": receipt_number,
-            "callback_payload": stk_callback
-        }
-
-        db.add(user)
-        db.add(transaction)
-        await db.commit()
-    else:
-        # Failed or Canceled by user
-        transaction.status = TransactionStatus.FAILED
-        transaction.description = f"M-Pesa Failed: {result_desc}"
-        transaction.metadata_json = {
-            **(transaction.metadata_json or {}),
-            "result_code": result_code,
-            "result_desc": result_desc
-        }
-        db.add(transaction)
-        await db.commit()
+    items = stk_callback.get("CallbackMetadata", {}).get("Item", [])
+    receipt = next((i.get("Value") for i in items if i.get("Name") == "MpesaReceiptNumber"), None)
+    try:
+        await verify_and_settle(db, transaction, receipt=receipt)
+    except Exception as exc:
+        logger.warning(f"[!] Daraja callback verification failed, will retry: {exc}")
 
     return {"ResultCode": 0, "ResultDesc": "Callback processed successfully"}
 
@@ -353,130 +307,33 @@ async def payhero_webhook_callback(
     db: AsyncSession = Depends(get_db)
 ) -> Any:
     """
-    Public Webhook endpoint for PayHero Kenya STK Push callbacks.
-    Handles responses for direct Till and Paybill payments.
+    PayHero webhook. Accepts both PayHero payload styles. The payload only tells us
+    which deposit to check; PayHero's status API decides whether it is credited.
     """
     try:
         data = await request.json()
+        response_data = data.get("response") or data
+        refs = [
+            response_data.get(key)
+            for key in (
+                "ExternalReference", "external_reference", "User_Reference",
+                "CheckoutRequestID", "checkout_request_id", "reference",
+            )
+        ]
+        receipt = response_data.get("MpesaReceiptNumber") or response_data.get("MPESA_Reference")
     except Exception:
-        return {"status": "error", "message": "Invalid JSON"}
+        return {"status": "error", "message": "Invalid payload"}
 
-    response_data = data.get("response", data) if isinstance(data, dict) else {}
-    status_raw = str(
-        response_data.get("Status")
-        or response_data.get("status")
-        or data.get("Status")
-        or data.get("status")
-        or response_data.get("PaymentStatus")
-        or ""
-    ).strip().lower()
-    external_ref = (
-        response_data.get("ExternalReference")
-        or response_data.get("external_reference")
-        or data.get("ExternalReference")
-        or data.get("external_reference")
-        or response_data.get("reference")
-        or data.get("reference")
-    )
-    checkout_id = (
-        response_data.get("CheckoutRequestID")
-        or response_data.get("checkout_request_id")
-        or data.get("CheckoutRequestID")
-        or data.get("checkout_request_id")
-    )
-    receipt_no = (
-        response_data.get("MpesaReceiptNumber")
-        or response_data.get("receipt")
-        or data.get("MpesaReceiptNumber")
-        or data.get("receipt")
-        or external_ref
-        or checkout_id
-    )
-
-    if not external_ref and not checkout_id:
-        return {"status": "acknowledged", "message": "Missing reference"}
-
-    filters = []
-    if external_ref:
-        filters.append(Transaction.payment_reference == str(external_ref))
-        filters.append(Transaction.metadata_json["external_reference"].astext == str(external_ref))
-    if checkout_id:
-        filters.append(Transaction.payment_reference == str(checkout_id))
-        filters.append(Transaction.metadata_json["checkout_request_id"].astext == str(checkout_id))
-
-    query = await db.execute(
-        select(Transaction)
-        .options(selectinload(Transaction.user))
-        .where(or_(*filters))
-        .with_for_update()
-    )
-    transaction = query.scalars().first()
-
-    # Fallback: if not found by ref, check latest pending deposit for matching phone & amount
+    refs = [str(r) for r in refs if r]
+    transaction = await _find_deposit(db, refs) if refs else None
     if not transaction:
-        phone = response_data.get("Phone") or response_data.get("phone") or data.get("phone_number")
-        amount_val = response_data.get("Amount") or data.get("amount")
-        if amount_val:
-            try:
-                amt_dec = Decimal(str(amount_val))
-                q_amt = await db.execute(
-                    select(Transaction)
-                    .options(selectinload(Transaction.user))
-                    .where(
-                        Transaction.type == TransactionType.DEPOSIT,
-                        Transaction.status == TransactionStatus.PENDING,
-                        Transaction.amount == amt_dec,
-                    )
-                    .order_by(desc(Transaction.created_at))
-                    .limit(1)
-                    .with_for_update()
-                )
-                transaction = q_amt.scalars().first()
-            except Exception:
-                pass
-
-    if not transaction:
+        logger.warning(f"[!] PayHero callback did not match any deposit: {refs}")
         return {"status": "acknowledged", "message": "Transaction not found locally"}
 
-    if transaction.status != TransactionStatus.PENDING:
-        return {"status": "acknowledged", "message": "Already processed"}
-
-    user = transaction.user
-    if not user:
-        return {"status": "error", "message": "User missing"}
-
-    is_success = (
-        status_raw in ["success", "successful", "0", "queued", "completed", "paid", "confirmed"]
-        or response_data.get("Success") is True
-        or data.get("success") is True
-    )
-
-    if is_success:
-        amount = Decimal(str(response_data.get("Amount", data.get("amount", transaction.amount))))
-        balance_before = user.balance
-        user.balance += amount
-        balance_after = user.balance
-
-        transaction.balance_before = balance_before
-        transaction.balance_after = balance_after
-        transaction.amount = amount
-        transaction.payment_reference = receipt_no
-        transaction.status = TransactionStatus.COMPLETED
-        transaction.description = f"PayHero Till Deposit (Receipt: {receipt_no})"
-        transaction.metadata_json = {
-            **(transaction.metadata_json or {}),
-            "mpesa_receipt": receipt_no,
-            "payhero_callback": data
-        }
-
-        db.add(user)
-        db.add(transaction)
-        await db.commit()
-    else:
-        transaction.status = TransactionStatus.FAILED
-        transaction.description = f"PayHero M-Pesa Failed: {response_data.get('Description', 'Cancelled')}"
-        db.add(transaction)
-        await db.commit()
+    try:
+        await verify_and_settle(db, transaction, receipt=receipt)
+    except Exception as exc:
+        logger.warning(f"[!] PayHero callback verification failed, will retry: {exc}")
 
     return {"status": "success", "message": "PayHero callback processed"}
 
@@ -491,94 +348,17 @@ async def query_mpesa_stk_status(
     Query the status of an ongoing STK Push deposit.
     Enables instant frontend polling and fallback validation.
     """
-    query = await db.execute(
-        select(Transaction)
-        .options(selectinload(Transaction.user))
-        .where(
-            or_(
-                Transaction.payment_reference == checkout_request_id,
-                Transaction.metadata_json["checkout_request_id"].astext == checkout_request_id,
-                Transaction.metadata_json["external_reference"].astext == checkout_request_id,
-            ),
-            Transaction.user_id == current_user.id
-        )
-    )
-    transaction = query.scalars().first()
-
+    transaction = await _find_deposit(db, [checkout_request_id], user_id=current_user.id)
     if not transaction:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment request not found.")
 
-    # If still pending, query PayHero or Daraja directly
-    if transaction.status == TransactionStatus.PENDING:
-        gw_type = (transaction.metadata_json or {}).get("gateway", "daraja")
-        if gw_type == "payhero":
-            try:
-                ext_ref = (transaction.metadata_json or {}).get("external_reference") or checkout_request_id
-                client_to_use = payhero_client
-                panel_id = (transaction.metadata_json or {}).get("panel_id")
-                if panel_id:
-                    try:
-                        q_p = await db.execute(select(ChildPanel).where(ChildPanel.id == uuid.UUID(panel_id)))
-                        cp = q_p.scalars().first()
-                        if cp:
-                            cp_gw = (cp.metadata_json or {}).get("payment_gateway", {})
-                            if cp_gw.get("payhero_api_key"):
-                                client_to_use = PayHeroClient(
-                                    api_key=cp_gw.get("payhero_api_key"),
-                                    api_secret=cp_gw.get("payhero_api_secret"),
-                                    channel_id=str(cp_gw.get("payhero_channel_id")),
-                                )
-                    except Exception:
-                        pass
-                ph_status = await client_to_use.check_payment_status(ext_ref)
-                st_low = str(ph_status.get("status", ph_status.get("Status", ""))).lower()
-                if st_low in ["success", "successful", "completed", "paid", "confirmed"] or ph_status.get("receipt"):
-                    balance_before = current_user.balance
-                    current_user.balance += transaction.amount
-                    balance_after = current_user.balance
+    try:
+        await verify_and_settle(db, transaction)
+    except Exception as exc:
+        logger.warning(f"[!] Status check failed, will retry: {exc}")
 
-                    receipt = ph_status.get("receipt") or ph_status.get("MpesaReceiptNumber") or ext_ref
-                    transaction.balance_before = balance_before
-                    transaction.balance_after = balance_after
-                    transaction.payment_reference = receipt
-                    transaction.status = TransactionStatus.COMPLETED
-                    transaction.description = f"PayHero Till Deposit (Receipt: {receipt})"
-                    transaction.metadata_json = {
-                        **(transaction.metadata_json or {}),
-                        "mpesa_receipt": receipt
-                    }
-
-                    db.add(current_user)
-                    db.add(transaction)
-                    await db.commit()
-                    await db.refresh(current_user)
-                    await db.refresh(transaction)
-            except Exception:
-                pass
-        else:
-            try:
-                status_data = await mpesa_client.verify_payment(checkout_request_id)
-                if status_data.result_code == "0":
-                    # Confirmed! Credit user
-                    balance_before = current_user.balance
-                    current_user.balance += transaction.amount
-                    balance_after = current_user.balance
-
-                    receipt = status_data.mpesa_receipt or f"QHJ{checkout_request_id[:8]}"
-                    transaction.balance_before = balance_before
-                    transaction.balance_after = balance_after
-                    transaction.payment_reference = receipt
-                    transaction.status = TransactionStatus.COMPLETED
-                    transaction.description = f"Lipa Na M-Pesa Deposit (Receipt: {receipt})"
-
-                    db.add(current_user)
-                    db.add(transaction)
-                    await db.commit()
-                    await db.refresh(current_user)
-                    await db.refresh(transaction)
-            except Exception:
-                pass
-
+    await db.refresh(transaction)
+    await db.refresh(current_user)
     return MpesaSTKStatusResponse(
         checkout_request_id=checkout_request_id,
         status=transaction.status,
@@ -626,6 +406,7 @@ async def initialize_paystack_checkout(
     # Record Pending Transaction
     transaction = Transaction(
         user_id=current_user.id,
+        tenant_id=current_user.tenant_id,
         type=TransactionType.DEPOSIT,
         amount=kes_equivalent,
         balance_before=current_user.balance,
@@ -668,66 +449,34 @@ async def verify_paystack_payment(
     Verify a Paystack transaction reference and credit user wallet atomically.
     """
     query = await db.execute(
-        select(Transaction)
-        .options(selectinload(Transaction.user))
-        .where(
-            Transaction.payment_reference == reference,
+        select(Transaction).where(
+            or_(
+                Transaction.payment_reference == reference,
+                Transaction.metadata_json["reference"].astext == reference,
+            ),
             Transaction.payment_method == PaymentMethod.PAYSTACK,
             Transaction.user_id == current_user.id
         )
-        .with_for_update()
     )
     transaction = query.scalars().first()
 
     if not transaction:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Paystack transaction reference not found.")
 
+    await verify_and_settle(db, transaction)
+    await db.refresh(transaction)
+    await db.refresh(current_user)
+
     if transaction.status == TransactionStatus.COMPLETED:
-        return PaymentVerifyResponse(
-            success=True,
-            status="completed",
-            message="Transaction already completed.",
-            tx_ref=reference,
-            amount_paid=Decimal(str(transaction.metadata_json.get("amount_paid", 0))),
-            currency_paid=transaction.metadata_json.get("currency_paid", "NGN"),
-            credited_kes=transaction.amount,
-            new_balance=current_user.balance
-        )
-
-    verify_res = await paystack_provider.verify_transaction(reference)
-    if verify_res.get("is_verified") or (verify_res.get("status") and verify_res.get("data", {}).get("status") == "success"):
         meta = transaction.metadata_json or {}
-        currency_paid = meta.get("currency_paid", "NGN")
-        amount_paid = Decimal(str(meta.get("amount_paid", "0"))) or Decimal(str(verify_res.get("amount", 0)))
-        credited_kes = exchange_rate_service.convert_to_kes(amount_paid, currency_paid)
-
-        balance_before = current_user.balance
-        current_user.balance += credited_kes
-        balance_after = current_user.balance
-
-        transaction.balance_before = balance_before
-        transaction.balance_after = balance_after
-        transaction.amount = credited_kes
-        transaction.status = TransactionStatus.COMPLETED
-        transaction.description = f"Paystack Verified Deposit ({currency_paid} {amount_paid})"
-        transaction.metadata_json = {
-            **meta,
-            "provider_response": verify_res
-        }
-
-        db.add(current_user)
-        db.add(transaction)
-        await db.commit()
-        await db.refresh(current_user)
-
         return PaymentVerifyResponse(
             success=True,
             status="completed",
             message="Paystack payment verified and wallet balance credited!",
             tx_ref=reference,
-            amount_paid=amount_paid,
-            currency_paid=currency_paid,
-            credited_kes=credited_kes,
+            amount_paid=Decimal(str(meta.get("amount_paid", 0))),
+            currency_paid=meta.get("currency_paid", "NGN"),
+            credited_kes=transaction.amount,
             new_balance=current_user.balance
         )
 
@@ -747,55 +496,23 @@ async def paystack_webhook_callback(
     """
     Public Webhook endpoint for Paystack event callbacks (e.g. charge.success).
     """
+    raw = await request.body()
+    expected = hmac.new(paystack_provider.secret_key.encode(), raw, hashlib.sha512).hexdigest()
+    signature = request.headers.get("x-paystack-signature", "")
+    if not paystack_provider.secret_key or not hmac.compare_digest(expected.encode(), signature.encode()):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid signature")
+
     try:
-        payload = await request.json()
-    except Exception:
+        payload = json.loads(raw)
+    except ValueError:
         return {"status": False, "message": "Invalid JSON"}
 
-    event = payload.get("event")
-    data = payload.get("data", {})
-    reference = data.get("reference")
-
-    if not reference or event != "charge.success":
+    reference = payload.get("data", {}).get("reference")
+    if not reference or payload.get("event") != "charge.success":
         return {"status": True, "message": "Ignored non-charge event"}
 
-    query = await db.execute(
-        select(Transaction)
-        .options(selectinload(Transaction.user))
-        .where(
-            Transaction.payment_reference == reference,
-            Transaction.payment_method == PaymentMethod.PAYSTACK
-        )
-        .with_for_update()
-    )
-    transaction = query.scalars().first()
-
-    if not transaction or transaction.status != TransactionStatus.PENDING:
-        return {"status": True, "message": "Transaction already finalized or not found"}
-
-    user = transaction.user
-    meta = transaction.metadata_json or {}
-    currency_paid = data.get("currency", meta.get("currency_paid", "NGN")).upper()
-    amount_subunits = Decimal(str(data.get("amount", 0)))
-    amount_paid = (amount_subunits / Decimal("100")) if amount_subunits > 0 else Decimal(str(meta.get("amount_paid", "0")))
-    credited_kes = exchange_rate_service.convert_to_kes(amount_paid, currency_paid)
-
-    balance_before = user.balance
-    user.balance += credited_kes
-    balance_after = user.balance
-
-    transaction.balance_before = balance_before
-    transaction.balance_after = balance_after
-    transaction.amount = credited_kes
-    transaction.status = TransactionStatus.COMPLETED
-    transaction.description = f"Paystack Webhook Deposit ({currency_paid} {amount_paid})"
-    transaction.metadata_json = {
-        **meta,
-        "webhook_payload": data
-    }
-
-    db.add(user)
-    db.add(transaction)
-    await db.commit()
+    transaction = await _find_deposit(db, [reference])
+    if transaction and transaction.payment_method == PaymentMethod.PAYSTACK:
+        await verify_and_settle(db, transaction)
 
     return {"status": True, "message": "Webhook processed successfully"}

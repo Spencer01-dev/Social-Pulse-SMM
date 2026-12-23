@@ -18,6 +18,7 @@ import asyncio
 import logging
 from app.core.database import AsyncSessionLocal
 from app.workers.order_tasks import sync_active_orders
+from app.services.deposit_service import sweep_pending_deposits
 
 logger = logging.getLogger("socialpulse.order_poller")
 
@@ -40,6 +41,18 @@ async def order_status_poller_loop():
             logger.error(f"[!] Error in automated order status poller: {e}")
 
         await asyncio.sleep(45 if checked > 0 else 120)
+
+
+async def pending_deposit_loop():
+    """Credits paid deposits whose webhook never arrived."""
+    while True:
+        count = 0
+        try:
+            async with AsyncSessionLocal() as session:
+                count = await sweep_pending_deposits(session)
+        except Exception as e:
+            logger.error(f"[!] Error re-checking pending deposits: {e}")
+        await asyncio.sleep(60 if count else 180)
 
 
 async def service_catalog_sync_loop():
@@ -665,6 +678,7 @@ async def lifespan(app: FastAPI):
     # Start background poller & catalog sync worker immediately so startup yields without delay
     poller_task = asyncio.create_task(order_status_poller_loop())
     catalog_sync_task = asyncio.create_task(service_catalog_sync_loop())
+    deposit_task = asyncio.create_task(pending_deposit_loop())
 
     # Background service sync: ensure JAP services are loaded if missing
     async def initial_services_check():
@@ -714,6 +728,7 @@ async def lifespan(app: FastAPI):
     print(f"[*] Shutting down {settings.PROJECT_NAME} backend...")
     poller_task.cancel()
     catalog_sync_task.cancel()
+    deposit_task.cancel()
     try:
         await poller_task
     except asyncio.CancelledError:

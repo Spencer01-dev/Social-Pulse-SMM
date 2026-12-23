@@ -105,6 +105,9 @@ class Settings(BaseSettings):
     PAYHERO_BASE_URL: str = "https://backend.payhero.co.ke/api/v2"
     PAYHERO_CALLBACK_URL: str = "https://social-pulse-smm-0geu.onrender.com/api/v1/payments/payhero/callback"
 
+    # How far back the background job re-checks unconfirmed deposits
+    PENDING_DEPOSIT_LOOKBACK_HOURS: int = 24
+
     # Currency
     PRIMARY_CURRENCY: str = "KES"
     DEFAULT_USD_TO_KES: float = 130.00

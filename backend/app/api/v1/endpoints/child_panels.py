@@ -1801,7 +1801,7 @@ async def adjust_child_panel_user_balance(
 
     tx = Transaction(
         user_id=user_record.id,
-        type=TransactionType.DEPOSIT if payload.amount >= Decimal("0.00") else TransactionType.WALLET_ADJUSTMENT,
+        type=TransactionType.DEPOSIT if payload.amount >= Decimal("0.00") else TransactionType.MANUAL_ADJUSTMENT,
         amount=payload.amount,
         balance_before=bal_before,
         balance_after=bal_after,

@@ -79,8 +79,6 @@ class PayHeroClient:
         cb_url = callback_url or self.callback_url
         if not cb_url or cb_url.startswith("http://localhost") or cb_url.startswith("http://127.0.0.1") or not cb_url.startswith("https://"):
             cb_url = "https://social-pulse-smm-0geu.onrender.com/api/v1/payments/payhero/callback"
-        if "social-pulse-smm.onrender.com" in cb_url:
-            cb_url = cb_url.replace("social-pulse-smm.onrender.com", "social-pulse-smm-0geu.onrender.com")
 
         if self.is_simulator:
             checkout_id = f"ws_CO_{uuid.uuid4().hex[:16]}"
@@ -111,7 +109,7 @@ class PayHeroClient:
         if account_name:
             payload["account_name"] = account_name
 
-        async with httpx.AsyncClient(timeout=self.timeout, verify=False) as client:
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(
                 f"{self.base_url}/payments",
                 json=payload,
@@ -147,27 +145,17 @@ class PayHeroClient:
                 "is_simulator": True,
             }
 
-        async with httpx.AsyncClient(timeout=self.timeout, verify=False) as client:
-            headers = self._get_headers()
-            candidates = [
-                f"{self.base_url}/transactions?reference={reference}",
-                f"{self.base_url}/transactions/{reference}",
-                f"{self.base_url}/payments/{reference}",
-            ]
-            for target_url in candidates:
-                try:
-                    response = await client.get(target_url, headers=headers)
-                    if response.status_code == 200:
-                        data = response.json()
-                        if isinstance(data, list) and len(data) > 0:
-                            return data[0]
-                        if isinstance(data, dict):
-                            if "data" in data and isinstance(data["data"], list) and len(data["data"]) > 0:
-                                return data["data"][0]
-                            return data
-                except Exception:
-                    continue
-
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.get(
+                f"{self.base_url}/transaction-status",
+                params={"reference": reference},
+                headers=self._get_headers(),
+            )
+        if response.status_code == 200:
+            data = response.json()
+            if isinstance(data, dict):
+                return data
+        logger.warning(f"PayHero status check for {reference}: HTTP {response.status_code}")
         return {"status": "Pending", "reference": reference}
 
 
